@@ -1505,6 +1505,10 @@ pub struct Fingerprint {
     /// Whether a procedural macro read foreign span data during the previous compile.
     #[serde(skip)]
     observes_foreign_span: bool,
+    /// The latest rustc start of this unit and its transitive dependencies, if every one of
+    /// them is an immutable registry unit that is fresh in this invocation.
+    #[serde(skip)]
+    registry_closure_latest_start: Option<FileTime>,
     /// Whether dependency freshness can permit reuse after the local input check.
     #[serde(skip)]
     early_cutoff_candidate: AtomicBool,
@@ -1909,6 +1913,7 @@ impl LocalFingerprint {
         checksum_parallelism: ChecksumParallelism<'_>,
         defer_files: bool,
         _input_bytes: Option<&Path>,
+        saw_current_dependency_metadata: bool,
         observes_foreign_span: &mut bool,
         recheck_dependent_links: &mut bool,
     ) -> CargoResult<Option<StaleItem>> {
@@ -1930,15 +1935,18 @@ impl LocalFingerprint {
                 } else {
                     dep_info::Inputs::Ordinary
                 };
-                let Some(info) =
+                let Some(mut info) =
                     dep_info::parse_dep_info_inputs(pkg_root, build_root, &dep_info, inputs)?
                 else {
                     return Ok(Some(StaleItem::MissingFile { path: dep_info }));
                 };
                 *recheck_dependent_links |= info.recheck_dependent_links;
-                if let Some(path) = info.foreign_span_marker {
+                if let Some(path) = info.foreign_span_marker.take() {
                     *observes_foreign_span = true;
-                    return Ok(Some(StaleItem::MissingFile { path }));
+                    if !saw_current_dependency_metadata {
+                        return Ok(Some(StaleItem::MissingFile { path }));
+                    }
+                    info.files.remove(&path);
                 }
                 for (key, previous) in info.env.iter() {
                     let manifest_value = pkg.manifest().metadata().env_var(key);
@@ -2125,6 +2133,7 @@ impl Fingerprint {
             recheck_dependent_links: AtomicBool::new(false),
             fresh_doctest_inputs: false,
             observes_foreign_span: false,
+            registry_closure_latest_start: None,
             early_cutoff_candidate: AtomicBool::new(false),
             previously_changed_metadata_dependency: AtomicBool::new(false),
             outputs: Vec::new(),
@@ -2479,6 +2488,7 @@ impl Fingerprint {
         may_defer_files: bool,
         input_bytes: Option<&Path>,
         checksum_parallelism: ChecksumParallelism<'_>,
+        immutable_registry_unit: bool,
     ) -> CargoResult<()> {
         assert!(!self.fs_status.get_mut().unwrap().up_to_date());
 
@@ -2507,6 +2517,8 @@ impl Fingerprint {
             // We had no output files. This means we're an overridden build
             // script and we're just always up to date because we aren't
             // watching the filesystem.
+            self.registry_closure_latest_start =
+                immutable_registry_unit.then_some(FileTime::zero());
             *self.fs_status.get_mut().unwrap() = FsStatus::UpToDate {
                 mtimes,
                 link_mtime: None,
@@ -2519,11 +2531,16 @@ impl Fingerprint {
         );
 
         let mut dependency_status = None;
+        let mut dependencies_latest_start = immutable_registry_unit.then_some(FileTime::zero());
         for dep in self.deps.iter() {
             // Extract needed data from the dependency's fs_status under the lock,
             // then drop the lock before potentially modifying self.fs_status.
             let dep_info = {
                 let dep_fs_status = dep.fingerprint.fs_status.lock().unwrap();
+                dependencies_latest_start = dependencies_latest_start
+                    .filter(|_| matches!(*dep_fs_status, FsStatus::UpToDate { .. }))
+                    .zip(dep.fingerprint.registry_closure_latest_start)
+                    .map(|(latest, start)| latest.max(start));
                 match &*dep_fs_status {
                     FsStatus::UpToDate { mtimes, link_mtime } => {
                         // If our dependency edge only requires the rmeta file to be present
@@ -2608,6 +2625,25 @@ impl Fingerprint {
                 Some(FsStatus::StaleDepFingerprint { .. })
             );
         let worktree_seed = self.ohm_worktree_namespace.is_some();
+        // A procedural macro can observe positions and hygiene in a dependency's metadata,
+        // which a rebuild may change without changing the public hash. This unit saw the
+        // current metadata if no dependency is stale now or started rustc after it did.
+        // Compare starts, kept by the dep-info records: a rebuild that preserves the public
+        // hash also restores the output times. An equal time proves no order.
+        let dependencies_latest_start =
+            dependencies_latest_start.filter(|_| dependency_status.is_none());
+        let own_start = dependencies_latest_start.and_then(|_| {
+            let local = self.local.get_mut().unwrap();
+            local.iter().find_map(|local| match local {
+                LocalFingerprint::CheckDepInfo { dep_info, .. } => {
+                    paths::mtime(&build_root.join(dep_info)).ok()
+                }
+                _ => None,
+            })
+        });
+        let saw_current_dependency_metadata = dependencies_latest_start
+            .zip(own_start)
+            .is_some_and(|(dependencies, own)| dependencies < own);
         for local in self.local.get_mut().unwrap().iter() {
             if let Some(item) = local.find_stale_item(
                 mtime_cache,
@@ -2621,6 +2657,7 @@ impl Fingerprint {
                 checksum_parallelism,
                 defer_files,
                 input_bytes,
+                saw_current_dependency_metadata,
                 &mut self.observes_foreign_span,
                 self.recheck_dependent_links.get_mut(),
             )? {
@@ -2661,6 +2698,11 @@ impl Fingerprint {
                 }
             }
         }
+
+        // Running a build script starts no rustc; its result reaches dependents by
+        // recompiling its package.
+        self.registry_closure_latest_start =
+            dependencies_latest_start.map(|latest| own_start.map_or(latest, |own| latest.max(own)));
 
         // Everything was up to date! Record such.
         *self.fs_status.get_mut().unwrap() = FsStatus::UpToDate { mtimes, link_mtime };
@@ -2858,6 +2900,7 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     let may_defer_files = matches!(unit.mode, CompileMode::Check { test: false })
         && unit.is_local()
         && unit_can_use_early_cutoff(build_runner, unit);
+    let immutable_registry_unit = is_immutable_registry_unit(build_runner, unit);
     fingerprint.check_filesystem(
         &mut build_runner.mtime_cache,
         &mut build_runner.checksum_cache,
@@ -2880,6 +2923,7 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
             #[cfg(all(test, unix))]
             workers_started: None,
         },
+        immutable_registry_unit,
     )?;
 
     // A native input marker restricts reuse when Cargo needs to rebuild. A warm
@@ -3314,6 +3358,7 @@ fn calculate_normal(
         recheck_dependent_links: AtomicBool::new(false),
         fresh_doctest_inputs: false,
         observes_foreign_span: false,
+        registry_closure_latest_start: None,
         rustflags: extra_flags,
         fs_status: Mutex::new(FsStatus::Stale),
         build_state: Mutex::new(BuildState::Pending),
@@ -3321,6 +3366,21 @@ fn calculate_normal(
         previously_changed_metadata_dependency: AtomicBool::new(false),
         outputs,
     })
+}
+
+/// Whether the unit's sources and Rust inputs cannot change behind its fingerprint. A
+/// replacement keeps the registry package ID even when a local vendor directory supplies
+/// the files, and a crate found through `-L` or `--extern` is not among the dependencies.
+fn is_immutable_registry_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    let source_id = unit.pkg.package_id().source_id();
+    source_id.is_remote_registry()
+        && build_runner
+            .bcx
+            .packages
+            .sources()
+            .get(source_id)
+            .is_some_and(|source| source.replaced_source_id().is_remote_registry())
+        && !super::has_external_crate_inputs(build_runner, unit)
 }
 
 /// Calculate a fingerprint for an "execute a build script" unit.  This is an
