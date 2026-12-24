@@ -8584,3 +8584,46 @@ fn terminal_binary_rechecks_inputs_after_build_scripts() {
         .with_stderr_contains("error[E0308]: mismatched types")
         .run();
 }
+
+#[cfg(windows)]
+#[cargo_test]
+fn ohm_registry_script_watches_its_sources_by_another_spelling() {
+    // Like a Windows short name, a different case names the same file.
+    Package::new("dep", "1.0.0")
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let root = std::env::var("CARGO_MANIFEST_DIR").unwrap().to_uppercase();
+                println!("cargo::rerun-if-changed={root}\\src\\lib.rs");
+            }
+            "#,
+        )
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                dep = "1.0"
+            "#,
+        )
+        .file("src/lib.rs", "pub use dep;")
+        .build();
+
+    p.cargo("build").run();
+    p.cargo("build -v")
+        .with_stderr_data(str![[r#"
+[FRESH] dep v1.0.0
+[FRESH] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}

@@ -393,7 +393,7 @@ use std::fs::File;
 use std::hash::{self, Hash, Hasher};
 use std::io::{self, Read as _};
 use std::ops::Not;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3686,6 +3686,7 @@ fn local_fingerprints_deps(
                         || started.is_none_or(|start| !stable_link_before(link, pkg_root, start));
                 });
                 if mtime.is_some() {
+                    let full = package_spelling(&full, pkg_root).unwrap_or(full);
                     // A workspace member can declare inputs in a sibling directory.
                     // Check their lookup path back to the common workspace root.
                     let lookup_root = if paths::normalize_path(&full).starts_with(pkg_root) {
@@ -3868,6 +3869,21 @@ fn stable_link_before(link: &Path, root: &Path, start: FileTime) -> bool {
         _ => {}
     }
     stable_lookup_before(link, root, start) && stable_lookup_before(&target, root, start)
+}
+
+/// Spell a path into the package from `pkg_root` if the script named the package another
+/// way, such as by a Windows short name. A path through a link or `..` keeps its own
+/// lookup, because it depends on directories that the respelled path does not name.
+fn package_spelling(path: &Path, pkg_root: &Path) -> Option<PathBuf> {
+    if path.starts_with(pkg_root)
+        || path.components().any(|part| part == Component::ParentDir)
+        || path.ancestors().any(Path::is_symlink)
+    {
+        return None;
+    }
+    let path = fs::canonicalize(path).ok()?;
+    let relative = path.strip_prefix(fs::canonicalize(pkg_root).ok()?).ok()?;
+    Some(pkg_root.join(relative))
 }
 
 /// Check if a name could have appeared or disappeared during the script.
